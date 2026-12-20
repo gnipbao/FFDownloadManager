@@ -94,6 +94,15 @@ pub struct NewMediaTask {
     pub sha256: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewArticleTasks {
+    pub preview_id: String,
+    pub format_ids: Vec<String>,
+    #[serde(default = "default_connections")]
+    pub connections: usize,
+}
+
 fn default_connections() -> usize {
     4
 }
@@ -167,6 +176,40 @@ fn validate_filename(name: &str) -> Result<()> {
         "文件名不能以点开头，不能使用系统保留名称或字符，且须短于 180 字节"
     );
     Ok(())
+}
+
+fn queued_task(
+    url: String,
+    filename: String,
+    connections: usize,
+    expected_sha256: Option<String>,
+    media: Option<MediaPlan>,
+    authorization_required: bool,
+    demo: bool,
+) -> Task {
+    Task {
+        id: DownloadId::new().to_string(),
+        filename,
+        url,
+        connections,
+        state: "queued".into(),
+        created_at: now_ms(),
+        completed_at: None,
+        total_bytes: media.as_ref().and_then(MediaPlan::total_size),
+        completed_bytes: 0,
+        speed_bytes: 0,
+        active_connections: 0,
+        eta_seconds: None,
+        sha256: None,
+        expected_sha256,
+        error: None,
+        last_run_seconds: None,
+        average_mbps: None,
+        demo,
+        authorization_required,
+        authorization_needed: false,
+        media,
+    }
 }
 
 fn job_path(directory: &Path, filename: &str) -> PathBuf {
@@ -419,6 +462,84 @@ impl DownloadService {
         )
     }
 
+    /// One cached rendition per selected article video. Check every choice
+    /// before publishing any jobs so a retry cannot duplicate a partial batch.
+    pub async fn create_article_tasks(
+        self: &Arc<Self>,
+        request: NewArticleTasks,
+    ) -> Result<Vec<Task>> {
+        use futures_util::{stream, StreamExt, TryStreamExt};
+        ensure!((1..=16).contains(&request.connections), "连接数须为 1–16");
+        ensure!(
+            (1..=64).contains(&request.format_ids.len()),
+            "请选择 1–64 个文章视频"
+        );
+        let mut seen = std::collections::HashSet::new();
+        let mut plans = Vec::new();
+        for format in &request.format_ids {
+            let plan = self.media.select(&request.preview_id, format)?;
+            ensure!(plan.is_article_video(), "该格式不属于文章视频");
+            ensure!(
+                seen.insert(plan.source_id.clone()),
+                "同一视频只能选择一个清晰度"
+            );
+            validate_filename(&plan.filename())?;
+            plans.push(plan);
+        }
+        // All network activity happens outside the task-store lock.
+        let checks = stream::iter(plans)
+            .map(|plan| async move {
+                self.media.validate_download(&plan).await.with_context(|| {
+                    format!("{} 暂时不可下载，请更换清晰度或取消勾选后重试", plan.label)
+                })?;
+                Ok::<_, anyhow::Error>(plan)
+            })
+            .buffered(4)
+            .try_collect::<Vec<_>>();
+        let plans = tokio::time::timeout(Duration::from_secs(40), checks)
+            .await
+            .context("文章视频检查超时，未添加任务，请重试或分批选择")??;
+        self.enqueue_article(plans, request.connections)
+    }
+
+    fn enqueue_article(
+        self: &Arc<Self>,
+        plans: Vec<MediaPlan>,
+        connections: usize,
+    ) -> Result<Vec<Task>> {
+        let mut inner = self.inner.lock().unwrap();
+        ensure!(!inner.stopping, "服务正在退出，请稍后重试");
+        let start = inner.tasks.len();
+        let result = (|| {
+            for plan in plans {
+                let filename = self.available_filename(&inner, &plan.filename())?;
+                let connections = source_connections(&plan.source_url, Some(&plan), connections);
+                inner.tasks.push(queued_task(
+                    plan.source_url.clone(),
+                    filename,
+                    connections,
+                    None,
+                    Some(plan),
+                    false,
+                    false,
+                ));
+            }
+            self.persist(&inner)
+        })();
+        if let Err(error) = result {
+            inner.tasks.truncate(start);
+            return Err(error);
+        }
+        let tasks = inner.tasks[start..]
+            .iter()
+            .cloned()
+            .map(Task::for_display)
+            .collect();
+        drop(inner);
+        self.schedule();
+        Ok(tasks)
+    }
+
     /// Captured plans are created by the Rust proxy, never accepted from the browser.
     pub fn create_captured(self: &Arc<Self>, plan: MediaPlan, connections: usize) -> Result<Task> {
         ensure!((1..=16).contains(&connections), "连接数须为 1–16");
@@ -451,29 +572,15 @@ impl DownloadService {
             TaskSource::File(authorization) => (None, authorization),
             TaskSource::Media(plan) => (Some(*plan), None),
         };
-        let task = Task {
-            id: DownloadId::new().to_string(),
-            filename,
+        let task = queued_task(
             url,
+            filename,
             connections,
-            state: "queued".into(),
-            created_at: now_ms(),
-            completed_at: None,
-            total_bytes: media.as_ref().and_then(MediaPlan::total_size),
-            completed_bytes: 0,
-            speed_bytes: 0,
-            active_connections: 0,
-            eta_seconds: None,
-            sha256: None,
             expected_sha256,
-            error: None,
-            last_run_seconds: None,
-            average_mbps: None,
-            demo,
-            authorization_required: authorization.is_some(),
-            authorization_needed: false,
             media,
-        };
+            authorization.is_some(),
+            demo,
+        );
         inner.tasks.push(task.clone());
         if let Err(e) = self.persist(&inner) {
             inner.tasks.pop();
@@ -904,5 +1011,159 @@ mod authorization_tests {
         assert!(!std::fs::read_to_string(state.join("tasks.json"))
             .unwrap()
             .contains("replacement-secret"));
+    }
+}
+
+#[cfg(test)]
+mod article_tests {
+    use super::*;
+    use crate::{
+        resolver::{
+            Assembly, ExtractedFormat, ExtractedResource, MediaStream, ResourceExtractor, Url,
+        },
+        test_server::{fixture_data, ServerConfig, TestServer},
+    };
+
+    struct ArticleFixture(String);
+
+    #[async_trait::async_trait]
+    impl ResourceExtractor for ArticleFixture {
+        fn supports(&self, url: &Url) -> bool {
+            url.host_str() == Some("article.invalid")
+        }
+
+        async fn extract(&self, url: &Url) -> Result<ExtractedResource> {
+            let formats = [(1, 360), (1, 576), (2, 360), (2, 576), (3, 360), (3, 576)]
+                .into_iter()
+                .map(|(n, height)| {
+                    let mut link = format!("{}?clip={n}&quality={height}", self.0);
+                    if n == 3 && height == 360 {
+                        link = link.replace("/file.bin", "/missing");
+                    }
+                    ExtractedFormat {
+                        height,
+                        audio_only: false,
+                        plan: MediaPlan {
+                            source_url: url.to_string(),
+                            source_id: format!("x-article-42-{n}"),
+                            platform: "X".into(),
+                            title: format!("{n:02} - Article"),
+                            format_id: format!("{n}-{height}"),
+                            label: format!("视频 {n} · {height}p"),
+                            extension: "mp4".into(),
+                            assembly: Assembly::Direct,
+                            extracted_at: 1,
+                            streams: vec![MediaStream {
+                                url: link,
+                                headers: vec![],
+                                size: None,
+                                decrypt_key: None,
+                                transform: None,
+                            }],
+                        },
+                    }
+                })
+                .collect();
+            Ok(ExtractedResource {
+                source_url: url.to_string(),
+                title: "Article".into(),
+                platform: "X".into(),
+                duration_seconds: None,
+                formats,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn article_queue_checks_selection_and_creates_one_independent_job_per_clip() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = fixture_data(64 * 1024);
+        let server = TestServer::start(ServerConfig::new(bytes.clone()))
+            .await
+            .unwrap();
+        let mut service =
+            DownloadService::open(&dir.path().join("files"), &dir.path().join("state")).unwrap();
+        Arc::get_mut(&mut service).unwrap().media = MediaResolver::with_ffmpeg(None)
+            .unwrap()
+            .with_extractor(ArticleFixture(server.url.clone()));
+        let preview = service
+            .resolve_media("https://article.invalid/status/42")
+            .await
+            .unwrap();
+        assert_eq!(
+            preview
+                .formats
+                .iter()
+                .map(|f| (f.article_video.unwrap(), f.id.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (1, "1-576"),
+                (1, "1-360"),
+                (2, "2-576"),
+                (2, "2-360"),
+                (3, "3-576"),
+                (3, "3-360")
+            ]
+        );
+        assert!(!serde_json::to_string(&preview)
+            .unwrap()
+            .contains("file.bin"));
+        let request = |ids: &[&str]| NewArticleTasks {
+            preview_id: preview.id.clone(),
+            connections: 2,
+            format_ids: ids.iter().map(|s| s.to_string()).collect(),
+        };
+        for bad in [
+            &[][..],
+            &["1-360", "1-576"],
+            &["2-576", "unknown"],
+            &["1-576", "3-360"],
+        ] {
+            assert!(service.create_article_tasks(request(bad)).await.is_err());
+            assert!(service.snapshot().tasks.is_empty());
+        }
+        std::fs::write(
+            service.directory().join("01 - Article.mp4"),
+            b"preserve original",
+        )
+        .unwrap();
+        let tasks = service
+            .create_article_tasks(request(&["1-576", "2-360", "3-576"]))
+            .await
+            .unwrap();
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks[0].filename, "01 - Article (1).mp4");
+        assert!(tasks
+            .iter()
+            .all(|t| t.media.as_ref().unwrap().streams.is_empty()));
+        assert_eq!(tasks[1].media.as_ref().unwrap().format_id, "2-360");
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let snapshot = service.snapshot();
+                assert!(
+                    snapshot.tasks.iter().all(|t| t.state != "error"),
+                    "{:?}",
+                    snapshot.tasks
+                );
+                if snapshot.tasks.iter().all(|t| t.state == "completed") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        for task in &tasks {
+            assert_eq!(
+                std::fs::read(service.output_path(&task.id).unwrap()).unwrap(),
+                bytes
+            );
+        }
+        assert_eq!(
+            std::fs::read(service.directory().join("01 - Article.mp4")).unwrap(),
+            b"preserve original"
+        );
+        service.shutdown().await.unwrap();
+        server.stop().await.unwrap();
     }
 }

@@ -261,6 +261,7 @@ function suggestName() {
   filenameRequest = null;
   mediaPreview = null;
   mediaRequest = null;
+  showArticleControls(false);
   mediaSite = mediaPlatform($('#download-url').value, $('#download-mode').value);
   $('#download-authorization').hidden = !!mediaSite;
   $('#download-cookie-origin').textContent = 'Cookie 或请求 Header 仅发送到当前链接的 HTTPS 源站。';
@@ -338,7 +339,8 @@ function videoPlatform(raw) {
       || ['vm.tiktok.com', 'vt.tiktok.com'].includes(host) && short.test(path)) return 'TikTok';
     if (main('instagram.com') && /^\/(?:p|reel|reels|tv)\/[\w-]+\/?$/.test(path)) return 'Instagram';
     if ((main('x.com', 'twitter.com') || ['mobile.x.com', 'mobile.twitter.com'].includes(host))
-      && /^\/(?:[^/]+\/status|i\/web\/status|i\/status)\/\d+(?:\/(?:video|photo)\/\d+)?\/?$/.test(path)) return 'X';
+      && (/^\/(?:[^/]+\/status|i\/web\/status|i\/status)\/\d+(?:\/(?:video|photo)\/\d+)?\/?$/.test(path)
+        || /^\/i\/article\/\d{1,20}\/?$/.test(path))) return 'X';
     if ((main('reddit.com') || ['old.reddit.com', 'new.reddit.com'].includes(host)) && /^\/(?:r\/[^/]+\/)?comments\/[\w-]+(?:\/|$)/.test(path)
       || ['redd.it', 'www.redd.it'].includes(host) && short.test(path)) return 'Reddit';
     if (((main('kuaishou.com', 'chenzhongtech.com') || host === 'v.m.chenzhongtech.com') && /^\/(?:short-video|photo|video|fw\/photo)\/[\w-]+\/?$/.test(path))
@@ -572,10 +574,55 @@ function downloadAuthorizationChanged() {
     : '后缀会根据下载文件自动补全。';
 }
 
+function showArticleControls(show) {
+  $('#article-selection').hidden = !show;
+  $('#single-format').hidden = show;
+  $('#single-filename').hidden = show;
+  $('#single-checksum').hidden = show;
+  $('#download-sha').disabled = show;
+  if (!show) $('#article-videos').innerHTML = '';
+}
+
+function articleVideos(result) {
+  if (result.platform !== 'X' || !result.formats.length ||
+      !result.formats.every(f => Number.isInteger(f.article_video) && f.article_video > 0)) return null;
+  const groups = new Map();
+  for (const format of result.formats) {
+    const index = format.article_video;
+    if (!groups.has(index)) groups.set(index, {index, formats:[], selected:true, formatId:format.id});
+    groups.get(index).formats.push(format);
+  }
+  return [...groups.values()].sort((a, b) => a.index - b.index);
+}
+
+function renderArticleVideos() {
+  const clips = mediaPreview.articleVideos;
+  $('#article-videos').innerHTML = clips.map(clip => {
+    const name = `视频 ${String(clip.index).padStart(2, '0')}`;
+    const options = clip.formats.map(f => {
+      const label = f.label.replace(/^视频 \d+ · /, '');
+      return `<option value="${escape(f.id)}" ${f.id === clip.formatId ? 'selected' : ''}>${escape(label)}</option>`;
+    }).join('');
+    return `<div class="article-video"><label title="${escape(clip.formats[0].filename)}"><input type="checkbox" data-clip="${clip.index}" ${clip.selected ? 'checked' : ''}> ${name}</label><select class="field-input" aria-label="${name} 清晰度" data-quality="${clip.index}" ${clip.selected ? '' : 'disabled'}>${options}</select></div>`;
+  }).join('');
+  updateSubmitButton();
+}
+
 function updateSubmitButton() {
   const busy = mediaRequest?.version === filenameVersion;
   const unavailable = mediaPreview && !mediaPreview.formats.some(f => !f.needs_merge || mediaPreview.ffmpeg_available);
   $('#submit-download').disabled = submitting || busy || unavailable;
+  const clips = mediaPreview?.articleVideos;
+  if (clips) {
+    const count = clips.filter(clip => clip.selected).length;
+    const all = count === clips.length;
+    $('#article-all').checked = all;
+    $('#article-all').indeterminate = count > 0 && !all;
+    $('#article-count').textContent = `已选 ${count} / ${clips.length} 个视频`;
+    $('#submit-download').disabled = submitting || busy || !count;
+    $('#submit-download').innerHTML = icon('download') + (all ? `全部下载（${count}）` : count ? `下载所选（${count}）` : '请选择视频');
+    return;
+  }
   const noun = isMusicPlatform(mediaSite) ? '音频' : mediaSite === '网页资源' ? '资源' : '视频';
   $('#submit-download').innerHTML = busy ? `正在解析${noun}…` : mediaSite && !mediaPreview ? `${icon('search')}解析${noun}` : `${icon('download')}开始下载`;
 }
@@ -605,11 +652,12 @@ function applyMediaFormat() {
   $('#media-format-info').textContent = [format.total_bytes ? bytes(format.total_bytes) : '大小以下载时为准', format.needs_merge ? format.audio_only ? '下载完成后自动封装音频' : '下载完成后自动封装音视频' : format.audio_only ? '保存音频文件' : mediaPreview.platform === 'Direct File' ? '保存完整文件' : '保存视频文件', sourceInfo].filter(Boolean).join(' · ');
 }
 
-async function parseVideo() {
+async function parseVideo(retryFormat = null) {
   const version = filenameVersion;
   if (mediaRequest?.version === version) return mediaRequest.promise;
   const url = videoUrl($('#download-url').value.trim());
   mediaPreview = null;
+  showArticleControls(false);
   $('#media-panel').hidden = true;
   $('#form-error').hidden = true;
   $('#parse-video').disabled = true;
@@ -624,8 +672,29 @@ async function parseVideo() {
       const result = await api.resolveMedia(url, cookie);
       if (version !== filenameVersion || !$('#new-dialog').open) return;
       mediaPreview = result;
+      result.articleVideos = articleVideos(result);
       $('#media-panel .media-eyebrow').textContent = result.platform === 'Direct File' ? '文件信息' : result.formats.every(f => f.audio_only) ? '音频信息' : '视频信息';
       $('#media-title').textContent = result.title;
+      if (result.articleVideos) {
+        // Retrying one failed task must never submit the whole article.
+        if (typeof retryFormat === 'string') {
+          const original = result.formats.find(f => f.id === retryFormat);
+          for (const clip of result.articleVideos) {
+            clip.selected = clip.index === original?.article_video;
+            if (clip.selected) clip.formatId = original.id;
+          }
+          if (!original) {
+            $('#form-error').textContent = '原视频格式已变化，请重新勾选需要下载的视频。';
+            $('#form-error').hidden = false;
+          }
+        }
+        showArticleControls(true);
+        $('#media-panel .media-eyebrow').textContent = 'X 文章';
+        $('#media-meta').textContent = `正文中有 ${result.articleVideos.length} 个可下载视频`;
+        $('#media-panel').hidden = false;
+        renderArticleVideos();
+        return;
+      }
       const duration = result.duration_seconds ? `${Math.floor(result.duration_seconds / 60)}:${String(result.duration_seconds % 60).padStart(2, '0')}` : '';
       const platformLabel = {'Generic':'网页媒体', 'Direct File':'文件直链', 'CCTV':'央视网', 'Ixigua':'西瓜视频', 'PearVideo':'梨视频', 'WikimediaCommons':'Wikimedia Commons', 'Sohu':'搜狐视频', 'Haokan':'好看视频', 'HuyaVideo':'虎牙点播', 'NetEaseNews':'网易新闻'}[result.platform] || result.platform;
       $('#media-meta').textContent = [platformLabel, duration, `${result.formats.length} 个下载格式`].filter(Boolean).join(' · ');
@@ -654,7 +723,24 @@ async function parseVideo() {
   return promise;
 }
 
-$('#parse-video').addEventListener('click', parseVideo);
+$('#parse-video').addEventListener('click', () => parseVideo());
+$('#article-all').addEventListener('change', event => {
+  if (!mediaPreview?.articleVideos || submitting) return;
+  for (const clip of mediaPreview.articleVideos) clip.selected = event.target.checked;
+  renderArticleVideos();
+});
+$('#article-videos').addEventListener('change', event => {
+  const {clip, quality} = event.target.dataset;
+  const item = mediaPreview?.articleVideos?.find(v => v.index === Number(clip || quality));
+  if (!item || submitting) return;
+  if (clip) {
+    item.selected = event.target.checked;
+    $(`[data-quality="${item.index}"]`).disabled = !item.selected;
+  } else if (item.formats.some(f => f.id === event.target.value)) {
+    item.formatId = event.target.value;
+  }
+  updateSubmitButton();
+});
 $('#media-format').addEventListener('change', applyMediaFormat);
 document.querySelectorAll('[data-new]').forEach((button) => button.addEventListener('click', () => newDialog()));
 document.querySelectorAll('.close-dialog').forEach((button) => button.addEventListener('click', () => button.closest('dialog').close()));
@@ -683,6 +769,21 @@ $('#new-form').addEventListener('submit', async (event) => {
   try {
     if (!connected) throw new Error('本地服务尚未连接，请确认 FFDownload 服务正在运行。');
     clearTimeout(filenameTimer);
+    if (mediaPreview?.articleVideos) {
+      const format_ids = mediaPreview.articleVideos.filter(clip => clip.selected).map(clip => clip.formatId);
+      if (!format_ids.length) throw new Error('请至少选择一个视频。');
+      const version = filenameVersion;
+      button.textContent = '正在添加…';
+      const tasks = await api.createArticleTasks({
+        preview_id:mediaPreview.id, format_ids, connections:Number($('#download-connections').value),
+      });
+      if (version === filenameVersion && $('#new-dialog').open) $('#new-dialog').close();
+      setFilter('all');
+      $('#search').value = '';
+      toast(`已添加 ${tasks.length} 个文章视频`);
+      await refresh();
+      return;
+    }
     const url = videoUrl($('#download-url').value);
     const authorization = mediaSite ? undefined : authorizationForDownload(url, $('#download-cookie').value, $('#download-headers').value);
     const version = filenameVersion;
@@ -807,7 +908,7 @@ async function runAction(action, id) {
     if (!task) return;
     if ($('#detail-dialog').open) $('#detail-dialog').close();
     newDialog(task.media?.source_url || task.url);
-    await parseVideo();
+    await parseVideo(task.media?.format_id);
     return;
   }
   if (pending.has(id)) return;

@@ -1,5 +1,5 @@
-//! Public X posts. Only the official embed's response for this post may
-//! supply video URLs. The browser runs the player in an anonymous profile.
+//! Public X posts and their attached articles, in an anonymous browser profile.
+mod article;
 use crate::{
     browser::HeadlessPage,
     browser_metadata::{response_text, MetadataTraffic, MAX_BODY_BYTES},
@@ -45,7 +45,15 @@ fn post(url: &Url) -> Result<Post<'_>> {
     Ok(Post { id, index })
 }
 
-pub(crate) async fn resolve(input: &Url, legacy: &ytdown::Ytdown) -> Result<GenericResource> {
+pub(crate) enum Resource {
+    Post(GenericResource),
+    Article(article::Article),
+}
+
+pub(crate) async fn resolve(input: &Url, legacy: &ytdown::Ytdown) -> Result<Resource> {
+    if input.path().starts_with("/i/article/") {
+        bail!("请打开这篇 X 文章，复制发布文章的帖子链接（包含 /status/），无需查找单独的视频链接");
+    }
     let target = post(input)?;
     // ytdown selects the first video regardless of the URL suffix. Only
     // unindexed posts can safely use that fast path.
@@ -56,13 +64,13 @@ pub(crate) async fn resolve(input: &Url, legacy: &ytdown::Ytdown) -> Result<Gene
             if !info.is_live && info.id == target.id {
                 let candidates = variants(info.formats.iter().map(|f| (f.url.as_str(), f.bitrate)));
                 if !candidates.is_empty() {
-                    return Ok(GenericResource {
+                    return Ok(Resource::Post(GenericResource {
                         id: info.id,
                         title: title(&info.title, info.uploader_id.as_deref(), &target),
                         duration_seconds: info.duration.map(|duration| duration.as_secs()),
                         candidates,
                         embed: None,
-                    });
+                    }));
                 }
             }
         }
@@ -70,10 +78,19 @@ pub(crate) async fn resolve(input: &Url, legacy: &ytdown::Ytdown) -> Result<Gene
     let mut browser = tokio::time::timeout(Duration::from_secs(7), HeadlessPage::launch())
         .await
         .context("X 公开播放器启动超时")??;
-    let result = tokio::time::timeout(Duration::from_secs(19), embedded(&mut browser, &target))
-        .await
-        .context("X 公开播放器读取超时，请确认此帖子能在未登录的浏览器中播放")
-        .and_then(|result| result);
+    let result = tokio::time::timeout(Duration::from_secs(34), async {
+        let data = tokio::time::timeout(Duration::from_secs(16), embedded(&mut browser, &target))
+            .await
+            .context("X 公开播放器读取超时")??;
+        if let Some(article_id) = article::reference(&data, &target)? {
+            let article = article::load(&mut browser, &target, article_id, &data).await?;
+            return Ok(Resource::Article(article));
+        }
+        parse_tweet(&data, &target).map(Resource::Post)
+    })
+    .await
+    .context("X 公开播放器读取超时，请确认此帖子能在未登录的浏览器中播放")
+    .and_then(|result| result);
     let _ = tokio::time::timeout(Duration::from_secs(2), browser.close()).await;
     result
 }
@@ -101,13 +118,20 @@ fn tweet_result(raw: &str, id: &str) -> bool {
     endpoint(raw, "cdn.syndication.twimg.com", "/tweet-result", id)
 }
 
-async fn embedded(browser: &mut HeadlessPage, target: &Post<'_>) -> Result<GenericResource> {
+async fn embedded(browser: &mut HeadlessPage, target: &Post<'_>) -> Result<Value> {
     browser
         .call(
             "Network.enable",
             json!({
                 "maxTotalBufferSize": 4 * 1024 * 1024, "maxResourceBufferSize": MAX_BODY_BYTES
             }),
+        )
+        .await?;
+    // Obtain metadata without playing or preloading unselected clips.
+    browser
+        .call(
+            "Network.setBlockedURLs",
+            json!({"urls":["*://video.twimg.com/*"]}),
         )
         .await?;
     let url = format!(
@@ -155,7 +179,7 @@ async fn embedded(browser: &mut HeadlessPage, target: &Post<'_>) -> Result<Gener
                     continue;
                 };
                 let data = serde_json::from_str(&body).context("X 播放器返回的数据格式无效")?;
-                return parse_tweet(&data, target);
+                return Ok(data);
             }
             match traffic.rejected_status() {
                 Some(429) => bail!("X 请求过于频繁，请稍后重试"),

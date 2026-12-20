@@ -567,3 +567,94 @@ test('paused and failed HTTPS files expose Header editing in task details', () =
     assert.equal(form.field('#detail-actions').innerHTML.includes('编辑请求 Header'), expected, `${state} ${url} ${!!media}`);
   }
 });
+
+function articleForm() {
+  const form = downloadForm({url:'https://x.com/test/status/1234567890123456789'});
+  const {context, calls, field} = form;
+  Object.assign(context, { filenameRequest:null, mediaRequest:null, setTimeout() { return 1; },
+    icon:() => '', bytes:() => '1 MiB', escape:value => String(value) });
+  context.api.resolveMedia = async () => ({
+    id:'article-preview', title:'Public article', platform:'X', ffmpeg_available:false,
+    formats:[1,2,3].flatMap(n => [576,360,270].map(h => ({
+      id:'clip-'+n+'-'+h, article_video:n, label:'视频 0'+n+' · '+h+'p · MP4',
+      filename:'0'+n+' - Public article.mp4', extension:'mp4', needs_merge:false, audio_only:false,
+    }))),
+  });
+  context.api.createArticleTasks = async batch => {
+    calls.push(['createArticleTasks', JSON.parse(JSON.stringify(batch))]);
+    return batch.format_ids.map(id => ({id}));
+  };
+  vm.runInContext(source.slice(source.indexOf('function suggestName('), source.indexOf('function videoPlatform(')), context);
+  vm.runInContext(source.slice(source.indexOf('function updateSubmitButton('), source.indexOf("document.querySelectorAll('[data-new]')")), context);
+  context.suggestName();
+  return {...form, change(selector, target) { field(selector).listeners.get('change')({target}); }};
+}
+
+test('X article defaults to one top quality per video in a single batch without forwarding private fields', async () => {
+  const {context, calls, field} = articleForm();
+  await context.parseVideo();
+  assert.equal(field('#single-filename').hidden, true);
+  assert.equal(field('#article-selection').hidden, false);
+  assert.equal(field('#download-sha').disabled, true);
+  assert.match(field('#submit-download').innerHTML, /全部下载（3）/);
+  assert.equal(field('#article-all').checked, true);
+  assert.equal((field('#article-videos').innerHTML.match(/data-clip=/g)||[]).length, 3);
+  field('#download-cookie').value = 'not-sent';
+  field('#download-headers').value = 'Authorization: not-sent';
+  field('#download-sha').value = 'a'.repeat(64);
+  await context.submit({preventDefault() {}});
+  assert.deepEqual(calls, [['createArticleTasks',{preview_id:'article-preview',
+    format_ids:['clip-1-576','clip-2-576','clip-3-576'],connections:4}]]);
+});
+
+test('article selection persists quality changes, prevents empty submissions, and resets on a new URL', async () => {
+  const {context, calls, field, change} = articleForm();
+  await context.parseVideo();
+  change('#article-videos',{dataset:{quality:'2'},value:'clip-2-360'});
+  change('#article-all',{checked:false});
+  assert.equal(field('#submit-download').disabled,true);
+  await context.submit({preventDefault() {}});
+  assert.equal(calls.length,0);
+  change('#article-all',{checked:true});
+  change('#article-videos',{dataset:{clip:'1'},checked:false});
+  assert.equal(field('#article-all').indeterminate,true);
+  assert.match(field('#submit-download').innerHTML,/下载所选（2）/);
+  await context.submit({preventDefault() {}});
+  assert.deepEqual(calls[0][1].format_ids,['clip-2-360','clip-3-576']);
+  field('#download-url').value = 'https://ton.x.com/archive.zip';
+  context.suggestName();
+  assert.equal(field('#article-selection').hidden,true);
+  assert.equal(field('#single-filename').hidden,false);
+  assert.equal(field('#download-sha').disabled,false);
+  assert.equal(context.mediaPreview,null);
+});
+
+test('X article web and desktop adapters use the same scoped batch contract', async () => {
+  const apiSource = fs.readFileSync(path.join(__dirname, '../web/api.js'), 'utf8').replace(/^export /gm, '');
+  const batch = {preview_id:'article-preview', format_ids:['a','b'], connections:4};
+  const requests = [];
+  const web = vm.createContext({window:{}, AbortSignal, fetch:async (url,options) => {
+    requests.push({url,options}); return {ok:true,json:async () => []};
+  }});
+  vm.runInContext(apiSource+'\nglobalThis.testApi = api;', web);
+  await web.testApi.createArticleTasks(batch);
+  assert.equal(requests[0].url,'/api/media/article-tasks');
+  assert.deepEqual(JSON.parse(requests[0].options.body),batch);
+  const desktop = vm.createContext({window:{__TAURI__:{core:{invoke:async (command,args) => {
+    assert.equal(command,'desktop_create_article_tasks'); assert.equal(args.batch,batch); return [];
+  }}}}});
+  vm.runInContext(apiSource+'\nglobalThis.testApi = api;', desktop);
+  await desktop.testApi.createArticleTasks(batch);
+});
+
+test('retrying an article task never preselects unrelated clips', async () => {
+  const {context, calls, field} = articleForm();
+  await context.parseVideo('clip-2-360');
+  assert.match(field('#submit-download').innerHTML, /下载所选（1）/);
+  await context.submit({preventDefault() {}});
+  assert.deepEqual(calls[0][1].format_ids,['clip-2-360']);
+  const expired=articleForm();
+  await expired.context.parseVideo('no-longer-present');
+  assert.equal(expired.field('#submit-download').disabled,true);
+  assert.match(expired.field('#form-error').textContent,/重新勾选/);
+});

@@ -48,6 +48,14 @@
     "platform": "X"
   },
   {
+    "url": "https://x.com/i/article/1234567890123456789",
+    "platform": "X"
+  },
+  {
+    "url": "https://x.com/i/article/1234.zip",
+    "platform": null
+  },
+  {
     "url": "https://www.x.com/user/status/1234567890/video/1",
     "platform": "X"
   },

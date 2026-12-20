@@ -1,6 +1,6 @@
 //! Loopback HTTP host. The task service can also be hosted by a desktop shell.
 use crate::{
-    service::{DownloadService, NewMediaTask, NewTask},
+    service::{DownloadService, NewArticleTasks, NewMediaTask, NewTask},
     test_server::{fixture_data, fixture_router, ServerConfig},
 };
 use anyhow::{Context, Result};
@@ -75,6 +75,7 @@ impl LocalWeb {
             .route("/api/filename", post(filename))
             .route("/api/media/resolve", post(resolve_media))
             .route("/api/media/tasks", post(create_media))
+            .route("/api/media/article-tasks", post(create_article_tasks))
             .route("/api/demo", post(demo))
             .route("/api/pause-all", post(pause_all))
             .route("/api/tasks/{id}/pause", post(pause))
@@ -299,6 +300,12 @@ async fn create_media(
     Json(request): Json<NewMediaTask>,
 ) -> ApiResult<crate::service::Task> {
     Ok(Json(state.service.create_media(request).await?))
+}
+async fn create_article_tasks(
+    State(state): State<WebState>,
+    Json(request): Json<NewArticleTasks>,
+) -> ApiResult<Vec<crate::service::Task>> {
+    Ok(Json(state.service.create_article_tasks(request).await?))
 }
 async fn demo(State(state): State<WebState>) -> ApiResult<crate::service::Task> {
     Ok(Json(

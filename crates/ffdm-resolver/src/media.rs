@@ -52,6 +52,11 @@ pub struct MediaPlan {
 }
 
 impl MediaPlan {
+    /// Article renditions share a source ID only within one body video.
+    pub fn is_article_video(&self) -> bool {
+        self.platform == "X" && self.source_id.starts_with("x-article-")
+    }
+
     pub fn total_size(&self) -> Option<u64> {
         self.streams
             .iter()
@@ -157,6 +162,9 @@ pub struct MediaFormat {
     pub total_bytes: Option<u64>,
     pub needs_merge: bool,
     pub audio_only: bool,
+    /// One-based position of the clip in an article, shared by all its qualities.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub article_video: Option<usize>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -463,9 +471,15 @@ impl MediaResolver {
         platform_cookie: Option<&str>,
     ) -> Result<Resolved> {
         if platform == "X" {
-            let resource = crate::x::resolve(url, &self.other_platforms).await?;
-            self.normalize_generic(url.as_str(), platform, resource)
-                .await
+            match crate::x::resolve(url, &self.other_platforms).await? {
+                crate::x::Resource::Post(resource) => {
+                    self.normalize_generic(url.as_str(), platform, resource)
+                        .await
+                }
+                crate::x::Resource::Article(article) => {
+                    Ok(article_plans(url.as_str(), article.title, article.videos))
+                }
+            }
         } else if platform == "Instagram" {
             self.extract_instagram(url).await
         } else if platform == "Qishui Music" {
@@ -603,6 +617,7 @@ impl MediaResolver {
         let now = crate::utils::now_ms();
         let id = crate::utils::unique_id()?;
         let expires_at = now + CACHE_TTL_MS;
+        let mut clips = HashMap::new();
         let formats = resolved
             .plans
             .iter()
@@ -614,6 +629,10 @@ impl MediaResolver {
                 total_bytes: p.total_size(),
                 needs_merge: p.assembly != Assembly::Direct,
                 audio_only: *audio_only,
+                article_video: p.is_article_video().then(|| {
+                    let next = clips.len() + 1;
+                    *clips.entry(&p.source_id).or_insert(next)
+                }),
             })
             .collect();
         let mut cache = self.cache.lock().unwrap();
@@ -1015,6 +1034,47 @@ impl MediaResolver {
     }
 }
 
+// Preserve body order and avoid probing every rendition of a long article.
+// The service checks only the selected MP4s before it starts a transfer.
+fn article_plans(
+    url: &str,
+    title: String,
+    videos: Vec<crate::generic::GenericResource>,
+) -> Resolved {
+    let mut plans = Vec::new();
+    for video in videos {
+        for candidate in video.candidates {
+            plans.push((
+                candidate.height,
+                false,
+                MediaPlan {
+                    source_url: url.into(),
+                    source_id: video.id.clone(),
+                    platform: "X".into(),
+                    title: video.title.clone(),
+                    format_id: candidate.id,
+                    label: candidate.label,
+                    extension: candidate.extension,
+                    assembly: Assembly::Direct,
+                    streams: vec![MediaStream {
+                        url: candidate.url,
+                        headers: candidate.headers,
+                        size: candidate.size,
+                        decrypt_key: None,
+                        transform: None,
+                    }],
+                    extracted_at: crate::utils::now_ms(),
+                },
+            ));
+        }
+    }
+    Resolved {
+        title,
+        duration: None,
+        plans,
+    }
+}
+
 fn prepare_resolved(resolved: &mut Resolved) -> Result<()> {
     resolved
         .plans
@@ -1023,6 +1083,21 @@ fn prepare_resolved(resolved: &mut Resolved) -> Result<()> {
         !resolved.plans.is_empty(),
         "没有找到可下载的完整媒体文件；该链接可能需要登录，或仅提供暂不支持的流媒体格式"
     );
+    if resolved.plans.iter().all(|(_, _, p)| p.is_article_video()) {
+        // Keep the resolver's document order across both extraction and cache
+        // preparation. Only sort qualities within the same video.
+        for group in resolved
+            .plans
+            .chunk_by_mut(|a, b| a.2.source_id == b.2.source_id)
+        {
+            group.sort_by_key(|p| std::cmp::Reverse(p.0));
+        }
+        let mut seen = std::collections::HashSet::new();
+        resolved
+            .plans
+            .retain(|(_, _, p)| seen.insert(p.format_id.clone()));
+        return Ok(());
+    }
     resolved.plans.sort_by(|a, b| {
         a.1.cmp(&b.1)
             .then_with(|| {

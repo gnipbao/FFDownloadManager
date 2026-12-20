@@ -101,13 +101,23 @@
       <div id="platform-auth" hidden><label class="field-label" for="platform-cookie" id="platform-cookie-label">网页 Cookie</label><input id="platform-cookie" class="field-input" type="password" placeholder="仅用于本次解析，不保存" autocomplete="off" spellcheck="false" maxlength="16384"><p class="filename-hint" id="platform-cookie-hint"></p><details id="youtube-cookie-help" class="advanced" hidden><summary>如何获取 YouTube Cookie</summary><ol><li>在 Chrome 或 Edge 中打开该视频，按网站提示登录或验证，确认能够播放。</li><li>按 F12 打开开发者工具，选择 Network（网络），刷新页面，选中 youtube.com 的页面或 player 请求。</li><li>在 Request Headers（请求标头）中复制 Cookie 的单行值，粘贴到上方，再点击「解析视频」。不要复制 Set-Cookie、不要发送到聊天中。</li></ol><p class="filename-hint">浏览器和 FFDownload 应使用相同网络或代理。Cookie 不能替代账号权限，也不能保证通过平台验证；过期后需重新获取。</p></details></div>
       <section id="media-panel" class="media-panel" aria-label="视频解析结果" hidden>
         <div class="media-eyebrow">视频信息</div><h3 id="media-title"></h3><p id="media-meta"></p>
-        <label class="field-label" for="media-format">下载格式</label><select id="media-format" class="field-input"></select>
-        <p id="media-format-info" class="filename-hint" aria-live="polite"></p>
+        <div id="single-format">
+          <label class="field-label" for="media-format">下载格式</label><select id="media-format" class="field-input"></select>
+          <p id="media-format-info" class="filename-hint" aria-live="polite"></p>
+        </div>
+        <div id="article-selection" hidden>
+          <div class="article-toolbar">
+            <label><input type="checkbox" id="article-all"> 全选</label>
+            <span id="article-count" aria-live="polite"></span>
+          </div>
+          <div id="article-videos" role="group" aria-label="文章中的视频"></div>
+          <p class="filename-hint">按正文顺序编号保存，每段视频默认选择最高清晰度。</p>
+        </div>
       </section>
-      <label class="field-label" for="download-filename">文件名称 <span class="optional">自动识别，可修改</span></label><input id="download-filename" class="field-input" placeholder="粘贴链接后自动识别文件名和后缀" maxlength="180" autocomplete="off" aria-describedby="filename-hint"><p class="filename-hint" id="filename-hint" aria-live="polite">后缀会根据下载文件自动补全。</p>
+      <div id="single-filename"><label class="field-label" for="download-filename">文件名称 <span class="optional">自动识别，可修改</span></label><input id="download-filename" class="field-input" placeholder="粘贴链接后自动识别文件名和后缀" maxlength="180" autocomplete="off" aria-describedby="filename-hint"><p class="filename-hint" id="filename-hint" aria-live="polite">后缀会根据下载文件自动补全。</p></div>
       <div class="form-row"><label class="field-group"><span class="field-label">分段连接数</span><select id="download-connections" class="field-input"><option value="1">1 路 · 单连接</option><option value="4" selected>4 路 · 均衡</option><option value="8">8 路 · 高并发</option><option value="16">16 路 · 自定义测试</option></select></label><div class="connection-hint">速度取决于网络和下载源。<br>连接数更多不一定更快。</div></div>
       <details id="download-authorization" class="advanced authorization-help"><summary>下载授权 · Cookie / Header（可选）<span data-icon="chevron-down"></span></summary><p id="download-cookie-origin" class="filename-hint">Cookie 或请求 Header 仅发送到当前链接的 HTTPS 源站。</p><label class="field-label" for="download-cookie">下载请求的 Cookie</label><input id="download-cookie" class="field-input" type="password" placeholder="粘贴 Cookie 字段的值" autocomplete="off" spellcheck="false" maxlength="16384" aria-describedby="download-cookie-help"><p id="download-cookie-help" class="filename-hint">Cookie 或 Header 可只填写一项；仅在本次应用会话的内存中使用，不保存到磁盘。重启后需重新填写。</p><label class="field-label" for="download-headers">自定义 Header（可选）</label><textarea id="download-headers" class="mono" rows="4" placeholder="Authorization: Bearer …&#10;Referer: https://example.com/&#10;X-API-Key: …" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="download-headers-help"></textarea><p id="download-headers-help" class="filename-hint">每行 Name: Value，最多 48 条、16 KiB。Cookie 若已在上方填写，请勿在此重复。授权请求不跟随重定向。</p><ol><li>在已登录浏览器中打开开发者工具的 Network（网络），然后开始下载。</li><li>选中实际文件下载请求，在 Request Headers（请求标头）中复制所需的授权字段；Cookie 单行值可填写在上方。</li><li>仅粘贴到此处，请勿发送到聊天、日志或截图中。不会自动读取浏览器登录状态。</li></ol></details>
-      <details class="advanced"><summary>内容校验（可选）<span data-icon="chevron-down"></span></summary><label class="field-label" for="download-sha">发布方提供的 SHA-256</label><input id="download-sha" class="field-input mono" placeholder="64 位十六进制摘要" pattern="[a-fA-F0-9]{64}" maxlength="64"></details>
+      <details id="single-checksum" class="advanced"><summary>内容校验（可选）<span data-icon="chevron-down"></span></summary><label class="field-label" for="download-sha">发布方提供的 SHA-256</label><input id="download-sha" class="field-input mono" placeholder="64 位十六进制摘要" pattern="[a-fA-F0-9]{64}" maxlength="64"></details>
       <div class="save-location"><span data-icon="folder"></span><div><span>保存到</span><strong id="save-location">正在连接…</strong></div></div>
       <p id="form-error" class="form-error" role="alert" hidden></p>
       <div class="dialog-actions"><button type="button" class="button secondary close-dialog">取消</button><button type="submit" class="button primary" id="submit-download"><span data-icon="download"></span>开始下载</button></div>

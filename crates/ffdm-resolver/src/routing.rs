@@ -231,6 +231,7 @@ pub fn platform(raw: &str) -> Option<&'static str> {
             matches!(path.as_slice(), ["p" | "reel" | "reels" | "tv", id] if token(id))
         }
         "X" => match path.as_slice() {
+            ["i", "article", id] => number(id) && id.len() <= 20,
             [user, "status", id] => !user.is_empty() && number(id),
             ["i", "web", "status", id] => number(id),
             [user, "status", id, "video" | "photo", index] => {

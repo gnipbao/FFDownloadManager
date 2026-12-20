@@ -4,7 +4,7 @@
 use ffdownload::{
     filename::FilenameInfo,
     media::{safe_error, MediaPreview},
-    service::{DownloadService, NewMediaTask, NewTask, Snapshot, Task},
+    service::{DownloadService, NewArticleTasks, NewMediaTask, NewTask, Snapshot, Task},
 };
 use serde::Serialize;
 use std::{
@@ -206,6 +206,18 @@ async fn desktop_resolve_media(
 #[tauri::command]
 async fn desktop_create_media(state: State<'_, DesktopState>, task: NewMediaTask) -> Reply<Task> {
     state.service.create_media(task).await.map_err(error)
+}
+
+#[tauri::command]
+async fn desktop_create_article_tasks(
+    state: State<'_, DesktopState>,
+    batch: NewArticleTasks,
+) -> Reply<Vec<Task>> {
+    state
+        .service
+        .create_article_tasks(batch)
+        .await
+        .map_err(error)
 }
 
 #[tauri::command]
@@ -516,7 +528,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             desktop_snapshot, desktop_create, desktop_filename, desktop_resolve_media,
-            desktop_create_media, desktop_pause, desktop_resume, desktop_remove,
+            desktop_create_media, desktop_create_article_tasks, desktop_pause, desktop_resume, desktop_remove,
             desktop_reveal, desktop_pause_all, desktop_open_folder, desktop_copy_link, desktop_info,
             desktop_capabilities, desktop_capture, desktop_capture_browser, desktop_capture_stop, desktop_capture_clear, desktop_capture_download, desktop_capture_setup, desktop_capture_application_start, desktop_capture_restore, desktop_capture_certificate_open, desktop_benchmark, desktop_benchmark_start,
         ])

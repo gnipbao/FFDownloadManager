@@ -6,6 +6,7 @@ fn main() {
             "desktop_filename",
             "desktop_resolve_media",
             "desktop_create_media",
+            "desktop_create_article_tasks",
             "desktop_pause",
             "desktop_resume",
             "desktop_remove",

@@ -12,6 +12,7 @@
     "allow-desktop-filename",
     "allow-desktop-resolve-media",
     "allow-desktop-create-media",
+    "allow-desktop-create-article-tasks",
     "allow-desktop-pause",
     "allow-desktop-resume",
     "allow-desktop-remove",
