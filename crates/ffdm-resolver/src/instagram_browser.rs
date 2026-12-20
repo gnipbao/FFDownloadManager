@@ -1,19 +1,15 @@
 //! Read an Instagram post's normal public playback metadata in a disposable
 //! browser. The browser uses its own anonymous session; account profiles,
 //! account cookies and unrelated media requests are never imported.
+use crate::browser_metadata::{response_text, MetadataTraffic, MAX_BODY_BYTES};
 use crate::{browser::HeadlessPage, generic::GenericResource, instagram};
 use anyhow::{bail, ensure, Context, Result};
-use base64::Engine;
 use reqwest::Url;
 use serde_json::{json, Value};
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 
 const TOTAL_TIME: Duration = Duration::from_secs(20);
-// CDP wraps response bodies in JSON. Leave space for escaping below its 1 MiB
-// message limit, including when a small compressed response expands in memory.
-const MAX_BODY_BYTES: usize = 384 * 1024;
 const MAX_SNAPSHOT_BYTES: usize = 192 * 1024;
-const MAX_TRACKED_REQUESTS: usize = 48;
 
 pub(crate) async fn resolve(code: &str) -> Result<GenericResource> {
     ensure!(valid_code(code), "Instagram 作品编号无效");
@@ -94,7 +90,9 @@ async fn capture(browser: &mut HeadlessPage, code: &str) -> Result<GenericResour
             .context("读取 Instagram 作品页面状态失败")?;
         let snapshot = &inspection["result"]["value"];
         for event in browser.take_events() {
-            traffic.observe(&event, &frame, code);
+            traffic.observe(&event, &frame, |page, api| {
+                target_page(page, code) && metadata_url(api)
+            });
         }
         check_access_gate(snapshot)?;
         // A normal signup prompt is not a gate. Only metadata belonging to the
@@ -236,109 +234,6 @@ fn metadata_url(raw: &str) -> bool {
         })
 }
 
-#[derive(Default, Debug)]
-struct MetadataTraffic {
-    requests: HashMap<String, MetadataRequest>,
-    ready: Vec<String>,
-    accepted: usize,
-}
-
-#[derive(Debug)]
-struct MetadataRequest {
-    url: String,
-    response_ok: bool,
-}
-
-impl MetadataTraffic {
-    fn observe(&mut self, event: &Value, frame: &str, code: &str) {
-        let params = &event["params"];
-        let Some(request_id) = params["requestId"].as_str().filter(|id| id.len() <= 256) else {
-            return;
-        };
-        match event["method"].as_str() {
-            Some("Network.requestWillBeSent") => {
-                self.requests.remove(request_id);
-                self.ready.retain(|id| id != request_id);
-                let Some(url) = params["request"]["url"].as_str() else {
-                    return;
-                };
-                if self.accepted < MAX_TRACKED_REQUESTS
-                    && params["frameId"].as_str() == Some(frame)
-                    && params["documentURL"]
-                        .as_str()
-                        .is_some_and(|url| target_page(url, code))
-                    && metadata_url(url)
-                {
-                    self.accepted += 1;
-                    self.requests.insert(
-                        request_id.into(),
-                        MetadataRequest {
-                            url: url.into(),
-                            response_ok: false,
-                        },
-                    );
-                }
-            }
-            Some("Network.responseReceived") => {
-                if let Some(request) = self.requests.get_mut(request_id) {
-                    let response = &params["response"];
-                    request.response_ok = params["frameId"].as_str() == Some(frame)
-                        && response["url"].as_str() == Some(request.url.as_str())
-                        && response["status"].as_u64() == Some(200)
-                        && matches!(params["type"].as_str(), Some("XHR" | "Fetch"))
-                        && response["mimeType"].as_str().is_some_and(|mime| {
-                            matches!(
-                                mime.split(';').next().unwrap_or("").trim(),
-                                "application/json"
-                                    | "text/json"
-                                    | "text/plain"
-                                    | "application/x-javascript"
-                            )
-                        });
-                }
-            }
-            Some("Network.loadingFinished") => {
-                if let Some(request) = self.requests.remove(request_id) {
-                    if request.response_ok
-                        && self.ready.len() < 8
-                        && params["encodedDataLength"]
-                            .as_f64()
-                            .is_some_and(|len| len >= 0.0 && len <= MAX_BODY_BYTES as f64)
-                    {
-                        self.ready.push(request_id.into());
-                    }
-                }
-            }
-            Some("Network.loadingFailed") => {
-                self.requests.remove(request_id);
-                self.ready.retain(|id| id != request_id);
-            }
-            _ => {}
-        }
-    }
-
-    fn take_ready(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.ready)
-    }
-}
-
-fn response_text(response: &Value) -> Option<String> {
-    let body = response["body"].as_str()?;
-    if response["base64Encoded"].as_bool() == Some(true) {
-        if body.len() > MAX_BODY_BYTES.div_ceil(3) * 4 {
-            return None;
-        }
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(body)
-            .ok()?;
-        (bytes.len() <= MAX_BODY_BYTES)
-            .then(|| String::from_utf8(bytes).ok())
-            .flatten()
-    } else {
-        (body.len() <= MAX_BODY_BYTES).then(|| body.to_owned())
-    }
-}
-
 fn response_resource(response: &Value, code: &str) -> Result<Option<GenericResource>> {
     let Some(body) = response_text(response) else {
         return Ok(None);
@@ -361,6 +256,12 @@ fn response_resource(response: &Value, code: &str) -> Result<Option<GenericResou
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::browser_metadata::MAX_TRACKED_REQUESTS;
+    use base64::Engine;
+
+    fn matches_request(page: &str, api: &str) -> bool {
+        target_page(page, CODE) && metadata_url(api)
+    }
     const CODE: &str = "Cxample123";
     const PAGE: &str = "https://www.instagram.com/p/Cxample123/";
     const API: &str = "https://www.instagram.com/api/graphql";
@@ -388,10 +289,10 @@ mod tests {
     #[test]
     fn only_completed_official_metadata_from_requested_document_is_read() {
         let mut traffic = MetadataTraffic::default();
-        traffic.observe(&request(API, PAGE, "main"), "main", CODE);
-        traffic.observe(&response(API, "main"), "main", CODE);
+        traffic.observe(&request(API, PAGE, "main"), "main", matches_request);
+        traffic.observe(&response(API, "main"), "main", matches_request);
         assert!(traffic.take_ready().is_empty());
-        traffic.observe(&finished(2048), "main", CODE);
+        traffic.observe(&finished(2048), "main", matches_request);
         assert_eq!(traffic.take_ready(), ["r1"]);
         assert!(traffic.take_ready().is_empty());
         for (url, page, frame) in [
@@ -407,9 +308,9 @@ mod tests {
             (API, PAGE, "other-frame"),
         ] {
             let mut traffic = MetadataTraffic::default();
-            traffic.observe(&request(url, page, frame), "main", CODE);
-            traffic.observe(&response(url, frame), "main", CODE);
-            traffic.observe(&finished(2048), "main", CODE);
+            traffic.observe(&request(url, page, frame), "main", matches_request);
+            traffic.observe(&response(url, frame), "main", matches_request);
+            traffic.observe(&finished(2048), "main", matches_request);
             assert!(traffic.take_ready().is_empty(), "{url} {page} {frame}");
         }
     }
@@ -417,26 +318,26 @@ mod tests {
     #[test]
     fn redirects_errors_large_bodies_and_request_floods_are_bounded() {
         let mut traffic = MetadataTraffic::default();
-        traffic.observe(&request(API, PAGE, "main"), "main", CODE);
+        traffic.observe(&request(API, PAGE, "main"), "main", matches_request);
         traffic.observe(
             &request("https://other.test/api/graphql", PAGE, "main"),
             "main",
-            CODE,
+            matches_request,
         );
-        traffic.observe(&response(API, "main"), "main", CODE);
-        traffic.observe(&finished(2048), "main", CODE);
+        traffic.observe(&response(API, "main"), "main", matches_request);
+        traffic.observe(&finished(2048), "main", matches_request);
         assert!(traffic.take_ready().is_empty());
-        traffic.observe(&request(API, PAGE, "main"), "main", CODE);
-        traffic.observe(&response(API, "main"), "main", CODE);
-        traffic.observe(&finished(MAX_BODY_BYTES + 1), "main", CODE);
+        traffic.observe(&request(API, PAGE, "main"), "main", matches_request);
+        traffic.observe(&response(API, "main"), "main", matches_request);
+        traffic.observe(&finished(MAX_BODY_BYTES + 1), "main", matches_request);
         assert!(traffic.take_ready().is_empty());
         for n in 0..100 {
             let mut event = request(API, PAGE, "main");
             event["params"]["requestId"] = json!(format!("r{n}"));
-            traffic.observe(&event, "main", CODE);
+            traffic.observe(&event, "main", matches_request);
         }
-        assert!(traffic.requests.len() <= MAX_TRACKED_REQUESTS);
-        assert_eq!(traffic.accepted, MAX_TRACKED_REQUESTS);
+        assert!(traffic.counts().0 <= MAX_TRACKED_REQUESTS);
+        assert_eq!(traffic.counts().1, MAX_TRACKED_REQUESTS);
         assert!(!format!("{traffic:?}").contains("private-cookie-marker"));
     }
 

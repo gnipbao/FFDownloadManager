@@ -462,7 +462,11 @@ impl MediaResolver {
         platform: &str,
         platform_cookie: Option<&str>,
     ) -> Result<Resolved> {
-        if platform == "Instagram" {
+        if platform == "X" {
+            let resource = crate::x::resolve(url, &self.other_platforms).await?;
+            self.normalize_generic(url.as_str(), platform, resource)
+                .await
+        } else if platform == "Instagram" {
             self.extract_instagram(url).await
         } else if platform == "Qishui Music" {
             let track = self.qishui.resolve(url).await.map_err(|error| {
@@ -665,6 +669,7 @@ impl MediaResolver {
         if matches!(
             plan.platform.as_str(),
             "YouTube"
+                | "X"
                 | "Instagram"
                 | "Qishui Music"
                 | "Kuaishou"
@@ -890,10 +895,13 @@ impl MediaResolver {
                 }
             })
             .buffer_unordered(probe_concurrency);
-        // Instagram can spend up to 36 seconds on its bounded legacy, page and
-        // browser paths. Return the formats already checked before the host's
-        // 50-second limit, even if another candidate's CDN request stalls.
-        let probe_budget = if site == "Instagram" { 12 } else { 24 };
+        // Leave room for the browser fallback under the host's 50-second
+        // timeout, even when another candidate's CDN request stalls.
+        let probe_budget = if matches!(site, "Instagram" | "X") {
+            12
+        } else {
+            24
+        };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(probe_budget);
         let mut plans = Vec::new();
         loop {

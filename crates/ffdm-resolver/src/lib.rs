@@ -5,6 +5,7 @@
 //! format selection for interactive clients. Ordinary file transfers remain the
 //! responsibility of a downloader, not a website extractor.
 mod browser;
+mod browser_metadata;
 mod chinese_video;
 mod douyin;
 mod douyin_browser;
@@ -23,6 +24,7 @@ pub mod source_policy;
 pub mod suno_audio;
 pub mod utils;
 pub mod validation;
+mod x;
 mod youtube;
 
 pub use extractor::ResourceExtractor;
